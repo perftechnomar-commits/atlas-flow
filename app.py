@@ -2906,6 +2906,38 @@ def render_lubricating_oil_workspace(filtered_long_df: pd.DataFrame) -> None:
         st.download_button("Download lub oil Excel", st.session_state["atlas_lub_oil_export_bytes"], "atlasflow_lub_oil.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
+TEU_UNIT_FIELD_NAMES = {
+    "teu loaded units": "TEU Loaded Units",
+    "teu discharged units": "TEU Discharged Units",
+}
+
+
+def canonical_teu_unit_field(label: str) -> str:
+    return TEU_UNIT_FIELD_NAMES.get(label.strip().casefold(), label)
+
+
+def merge_teu_unit_rows(rows: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series]:
+    labels = rows["ValueDescription"].astype("string")
+    canonical = labels.str.strip().str.casefold().map(TEU_UNIT_FIELD_NAMES)
+    is_teu = canonical.notna()
+    if not is_teu.any():
+        return rows, pd.Series(dtype="int64")
+
+    teu = rows.loc[is_teu].copy()
+    teu["ValueDescription"] = canonical.loc[is_teu].to_numpy()
+    teu["_canonical_teu_label"] = labels.loc[is_teu].to_numpy() == teu["ValueDescription"].to_numpy()
+    teu["_has_teu_value"] = teu["ParsedValue"].notna()
+    keys = [*PIVOT_IDENTITY_COLUMNS, "ValueDescription"]
+    distinct = teu.loc[teu["_has_teu_value"]].drop_duplicates([*keys, "ParsedValue"])
+    conflicts = distinct.loc[distinct.duplicated(keys, keep=False)].drop_duplicates(keys)
+    counts = conflicts["ValueDescription"].value_counts()
+    # Prefer a reported value over a blank, then the canonical spelling.
+    # Keep the last source row when both priorities are equal.
+    teu = teu.sort_values(["_has_teu_value", "_canonical_teu_label", "_source_order"])
+    teu = teu.drop_duplicates(keys, keep="last").drop(columns=["_has_teu_value", "_canonical_teu_label"])
+    return pd.concat([rows.loc[~is_teu], teu], ignore_index=True), counts
+
+
 @st.cache_data(show_spinner=False)
 def build_pivot_table(filtered_long_df: pd.DataFrame, selected_variables: tuple[str, ...]) -> pd.DataFrame:
     if filtered_long_df.empty:
@@ -2926,9 +2958,12 @@ def build_pivot_table(filtered_long_df: pd.DataFrame, selected_variables: tuple[
             .reset_index(drop=True)
         )
     else:
-        selected_long = filtered_long_df[
-            filtered_long_df["ValueDescription"].astype("string").isin(api_selected_variables)
-        ].copy()
+        source_labels = filtered_long_df["ValueDescription"].astype("string")
+        selected_mask = source_labels.isin(api_selected_variables)
+        selected_teu = set(api_selected_variables).intersection(TEU_UNIT_FIELD_NAMES.values())
+        if selected_teu:
+            selected_mask |= source_labels.str.strip().str.casefold().map(TEU_UNIT_FIELD_NAMES).isin(selected_teu)
+        selected_long = filtered_long_df.loc[selected_mask].copy()
 
         if selected_long.empty:
             pivot_df = filtered_long_df[PIVOT_IDENTITY_COLUMNS].drop_duplicates().copy()
@@ -2937,6 +2972,14 @@ def build_pivot_table(filtered_long_df: pd.DataFrame, selected_variables: tuple[
         else:
             selected_long["ValueDescription"] = selected_long["ValueDescription"].astype(str)
             selected_long["_source_order"] = range(len(selected_long))
+            if selected_teu:
+                selected_long, conflicts = merge_teu_unit_rows(selected_long)
+                if not conflicts.empty:
+                    details = ", ".join(f"{field}: {count}" for field, count in conflicts.items())
+                    st.warning(
+                        f"Conflicting TEU values in the selected reports ({details}). "
+                        "The standard field spelling takes precedence; check Source Data to review the original values."
+                    )
             selected_long = selected_long.sort_values("_source_order")
             selected_long = selected_long.drop_duplicates(
                 [*PIVOT_IDENTITY_COLUMNS, "ValueDescription"],
@@ -10096,14 +10139,19 @@ def main() -> None:
             st.session_state.pop("atlas_filtered_long_cache_signature", None)
 
     variable_options = sorted(
-        set(available_variables(long_df)).union(DERIVED_VARIABLES),
+        {canonical_teu_unit_field(label) for label in available_variables(long_df)}.union(DERIVED_VARIABLES),
         key=str.casefold,
     )
     st.sidebar.markdown("### Pivot variables")
     previous_selected_variables = st.session_state.get("atlas_selected_variables", [])
     if not isinstance(previous_selected_variables, list):
         previous_selected_variables = []
-    valid_default_variables = [variable for variable in previous_selected_variables if variable in variable_options]
+    valid_default_variables = [
+        variable for variable in dict.fromkeys(map(canonical_teu_unit_field, previous_selected_variables))
+        if variable in variable_options
+    ]
+    if previous_selected_variables != valid_default_variables:
+        st.session_state["atlas_selected_variables"] = valid_default_variables
     selected_variables = st.sidebar.multiselect(
         "Variables to include and filter",
         options=variable_options,
