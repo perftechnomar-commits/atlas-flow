@@ -2908,9 +2908,12 @@ def render_lubricating_oil_workspace(filtered_long_df: pd.DataFrame) -> None:
         st.download_button("Download lub oil Excel", st.session_state["atlas_lub_oil_export_bytes"], "atlasflow_lub_oil.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 
+ONBOARD_UNITS_FIELD = "Total Units Onboard (All Categories)"
+
 TEU_UNIT_FIELD_NAMES = {
     "teu loaded units": "TEU Loaded Units",
     "teu discharged units": "TEU Discharged Units",
+    ONBOARD_UNITS_FIELD.casefold(): ONBOARD_UNITS_FIELD,
 }
 
 
@@ -2918,9 +2921,13 @@ def canonical_teu_unit_field(label: str) -> str:
     return TEU_UNIT_FIELD_NAMES.get(label.strip().casefold(), label)
 
 
-def merge_teu_unit_rows(rows: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series]:
+def merge_teu_unit_rows(
+    rows: pd.DataFrame,
+    identity_columns: list[str] = PIVOT_IDENTITY_COLUMNS,
+    field_names: dict[str, str] = TEU_UNIT_FIELD_NAMES,
+) -> tuple[pd.DataFrame, pd.Series]:
     labels = rows["ValueDescription"].astype("string")
-    canonical = labels.str.strip().str.casefold().map(TEU_UNIT_FIELD_NAMES)
+    canonical = labels.str.strip().str.casefold().map(field_names)
     is_teu = canonical.notna()
     if not is_teu.any():
         return rows, pd.Series(dtype="int64")
@@ -2929,7 +2936,7 @@ def merge_teu_unit_rows(rows: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series]:
     teu["ValueDescription"] = canonical.loc[is_teu].to_numpy()
     teu["_canonical_teu_label"] = labels.loc[is_teu].to_numpy() == teu["ValueDescription"].to_numpy()
     teu["_has_teu_value"] = teu["ParsedValue"].notna()
-    keys = [*PIVOT_IDENTITY_COLUMNS, "ValueDescription"]
+    keys = [*identity_columns, "ValueDescription"]
     distinct = teu.loc[teu["_has_teu_value"]].drop_duplicates([*keys, "ParsedValue"])
     conflicts = distinct.loc[distinct.duplicated(keys, keep=False)].drop_duplicates(keys)
     counts = conflicts["ValueDescription"].value_counts()
@@ -2979,7 +2986,7 @@ def build_pivot_table(filtered_long_df: pd.DataFrame, selected_variables: tuple[
                 if not conflicts.empty:
                     details = ", ".join(f"{field}: {count}" for field, count in conflicts.items())
                     st.warning(
-                        f"Conflicting TEU values in the selected reports ({details}). "
+                        f"Conflicting unit counts in the selected reports ({details}). "
                         "The standard field spelling takes precedence; check Source Data to review the original values."
                     )
             selected_long = selected_long.sort_values("_source_order")
@@ -8588,7 +8595,6 @@ CARGO_REPORT_IDENTITY_COLUMNS = [
     "ReportId", "ShipName", "ReportType", "StartDateTimeGMT", "EndDateTimeGMT", "StateName"
 ]
 
-ONBOARD_UNITS_FIELD = "Total Units Onboard (All Categories)"
 ONBOARD_UNITS_STATUS = "Onboard Units Status"
 
 CARGO_SUMMARY_FIELDS = [
@@ -8920,10 +8926,15 @@ def pivot_cargo_reports(cargo_long: pd.DataFrame, *, include_all_reports: bool =
         identities = work[CARGO_REPORT_IDENTITY_COLUMNS].drop_duplicates()
         labels = work["ValueDescription"].map(normalize_text)
         work = work.loc[labels.isin(cargo_value_keys())].copy()
-        work["ValueDescription"] = work["ValueDescription"].astype("string")
-        onboard = work["ValueDescription"].map(normalize_text).eq(normalize_text(ONBOARD_UNITS_FIELD))
-        work.loc[onboard, "ValueDescription"] = ONBOARD_UNITS_FIELD
     work["_source_order"] = range(len(work))
+    work, conflicts = merge_teu_unit_rows(
+        work, CARGO_REPORT_IDENTITY_COLUMNS, {ONBOARD_UNITS_FIELD.casefold(): ONBOARD_UNITS_FIELD}
+    )
+    if include_all_reports and not conflicts.empty:
+        st.warning(
+            f"{int(conflicts.sum())} voyage report(s) have conflicting onboard counts. "
+            "The value under the standard field spelling takes precedence."
+        )
     work = work.sort_values("_source_order").drop_duplicates(
         [*CARGO_REPORT_IDENTITY_COLUMNS, "ValueDescription"], keep="last"
     )
@@ -9388,7 +9399,7 @@ def render_cargo_voyages_workspace(
     voyage_end = pd.to_datetime(voyage["End"], errors="coerce", utc=True)
 
     detail_cache_signature = sha256(
-        f"onboard-units-v1|{overview_cache_signature}|{vessel}|{voyage_id}|{voyage_start}|{voyage_end}".encode("utf-8")
+        f"onboard-units-v2|{overview_cache_signature}|{vessel}|{voyage_id}|{voyage_start}|{voyage_end}".encode("utf-8")
     ).hexdigest()
     cached_detail = st.session_state.get("atlas_cargo_detail_cache")
     if (
