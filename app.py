@@ -233,6 +233,7 @@ PERFORMANCE_KPI_VALUE_ALIASES = {
 # Keep these in a dedicated controlled group so AtlasFlow can support the
 # Voyage Analysis workspace without broad-loading every ReportData variable.
 CARGO_VALUE_ALIASES = {
+    "Voyage Number": ["Voyage Number", "Voyage number", "Voyage No", "Voyage No."],
     "Cargo Weight [tons]": ["Cargo Weight [tons]"],
     "Cargo Weight Added [MT]": ["Cargo Weight Added [MT]", "Cargo Weight Added [tons]"],
     "Cargo Weight Removed [MT]": ["Cargo Weight Removed [MT]", "Cargo Weight Removed [tons]"],
@@ -2980,6 +2981,15 @@ def build_pivot_table(filtered_long_df: pd.DataFrame, selected_variables: tuple[
                 pivot_df[variable] = pd.NA
         else:
             selected_long["ValueDescription"] = selected_long["ValueDescription"].astype(str)
+            # Voyage identifiers may contain letters, punctuation or leading zeros.
+            voyage_fields = selected_long["ValueDescription"].str.strip().str.casefold().isin(
+                {"voyage number", "voyage no", "voyage no."}
+            )
+            if voyage_fields.any():
+                selected_long["ParsedValue"] = selected_long["ParsedValue"].astype(object)
+                selected_long.loc[voyage_fields, "ParsedValue"] = selected_long.loc[
+                    voyage_fields, "ReportedValue"
+                ].astype("string")
             selected_long["_source_order"] = range(len(selected_long))
             if selected_teu:
                 selected_long, conflicts = merge_teu_unit_rows(selected_long)
