@@ -70,7 +70,7 @@ SOURCE_CONFIGS = {
 MAX_ODATA_PAGES = 1000
 MAX_CONSECUTIVE_EMPTY_ODATA_PAGES = 2
 API_CACHE_TTL_SECONDS = 21600  # 6 hours
-API_FULL_START_DATE = date(2025, 6, 1)
+API_FULL_START_DATE = date(2025, 9, 1)
 PREVIOUS_API_FULL_START_DATE = date(2026, 1, 1)
 TABLE_PREVIEW_ROW_LIMIT = 1000
 DISPLAY_DATETIME_FORMAT = "%d/%m/%Y %H:%M"
@@ -272,6 +272,7 @@ CARGO_VALUE_ALIASES = {
     "Total Empty Units Weight (20 and 40ft) [tons]": ["Total Empty Units Weight (20 and 40ft) [tons]"],
     "Total 20ft Units Weight (Full and Empty)": ["Total 20ft Units Weight (Full and Empty)"],
     "Total 40 ft Units Weight (Full and Empty)": ["Total 40 ft Units Weight (Full and Empty)"],
+    "Total Units Onboard (All Categories)": ["Total Units Onboard (All Categories)"],
     "Total Units Weight (All Categories)": ["Total Units Weight (All Categories)"],
     "Draft Forward [m] (m)": ["Draft Forward [m] (m)", "Draft Forward [m]"],
     "Draft Aft [m] (m)": ["Draft Aft [m] (m)", "Draft Aft [m]"],
