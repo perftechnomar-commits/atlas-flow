@@ -8588,7 +8588,11 @@ CARGO_REPORT_IDENTITY_COLUMNS = [
     "ReportId", "ShipName", "ReportType", "StartDateTimeGMT", "EndDateTimeGMT", "StateName"
 ]
 
+ONBOARD_UNITS_FIELD = "Total Units Onboard (All Categories)"
+ONBOARD_UNITS_STATUS = "Onboard Units Status"
+
 CARGO_SUMMARY_FIELDS = [
+    ONBOARD_UNITS_FIELD,
     "Cargo Weight [tons]",
     "Total Number Full Units (20 and 40ft)",
     "Total Number Empty Units (20 and 40ft)",
@@ -8881,18 +8885,44 @@ def cargo_reportdata_for_voyage(
     # be stamped shortly before ShipPivots switches to the new VoyageId.
     # Deliberately do not include anything after voyage_end.
     margin = pd.Timedelta(hours=6)
-    time_mask = (
-        (start_values.ge(voyage_start - margin) & start_values.le(voyage_end))
-        | (end_values.ge(voyage_start - margin) & end_values.le(voyage_end))
+    event_time = end_values.fillna(start_values)
+    departure = long_df["ReportType"].astype("string").str.contains("departure", case=False, na=False)
+    # Only the nearest preceding departure can seed the selected voyage.
+    seed_candidates = vessel_mask & departure & event_time.ge(voyage_start - margin) & event_time.lt(voyage_start)
+    seed_time = event_time.loc[seed_candidates].max()
+    return long_df.loc[
+        vessel_mask & (
+            (event_time.ge(voyage_start) & event_time.le(voyage_end))
+            | (seed_candidates & event_time.eq(seed_time))
+        )
+    ].copy()
+
+
+def fill_onboard_units_by_report(frame: pd.DataFrame) -> pd.DataFrame:
+    result = frame.copy()
+    reported = pd.to_numeric(
+        result.get(ONBOARD_UNITS_FIELD, pd.Series(index=result.index, dtype="float64")),
+        errors="coerce",
     )
-    keys = long_df["ValueDescription"].map(normalize_text)
-    return long_df.loc[vessel_mask & time_mask & keys.isin(cargo_value_keys())].copy()
+    filled = reported.ffill()
+    result[ONBOARD_UNITS_FIELD] = filled
+    result[ONBOARD_UNITS_STATUS] = "Not available"
+    result.loc[filled.notna(), ONBOARD_UNITS_STATUS] = "Carried forward"
+    result.loc[reported.notna(), ONBOARD_UNITS_STATUS] = "Reported"
+    return result
 
 
-def pivot_cargo_reports(cargo_long: pd.DataFrame) -> pd.DataFrame:
+def pivot_cargo_reports(cargo_long: pd.DataFrame, *, include_all_reports: bool = False) -> pd.DataFrame:
     if cargo_long.empty:
-        return pd.DataFrame(columns=CARGO_REPORT_IDENTITY_COLUMNS)
+        return pd.DataFrame(columns=[*CARGO_REPORT_IDENTITY_COLUMNS, ONBOARD_UNITS_FIELD])
     work = cargo_long.copy()
+    if include_all_reports:
+        identities = work[CARGO_REPORT_IDENTITY_COLUMNS].drop_duplicates()
+        labels = work["ValueDescription"].map(normalize_text)
+        work = work.loc[labels.isin(cargo_value_keys())].copy()
+        work["ValueDescription"] = work["ValueDescription"].astype("string")
+        onboard = work["ValueDescription"].map(normalize_text).eq(normalize_text(ONBOARD_UNITS_FIELD))
+        work.loc[onboard, "ValueDescription"] = ONBOARD_UNITS_FIELD
     work["_source_order"] = range(len(work))
     work = work.sort_values("_source_order").drop_duplicates(
         [*CARGO_REPORT_IDENTITY_COLUMNS, "ValueDescription"], keep="last"
@@ -8909,15 +8939,19 @@ def pivot_cargo_reports(cargo_long: pd.DataFrame) -> pd.DataFrame:
     ).reset_index()
     
     pivot.columns.name = None
+    if include_all_reports:
+        pivot = identities.merge(pivot, on=CARGO_REPORT_IDENTITY_COLUMNS, how="left")
     pivot["StartDateTimeGMT"] = pd.to_datetime(
         pivot["StartDateTimeGMT"], errors="coerce", utc=True
     )
     pivot["EndDateTimeGMT"] = pd.to_datetime(
         pivot["EndDateTimeGMT"], errors="coerce", utc=True
     )
-    return pivot.sort_values(
-        ["StartDateTimeGMT", "ReportId"],
-        ascending=[True, True],
+    if not include_all_reports:
+        return pivot.sort_values(["StartDateTimeGMT", "ReportId"]).reset_index(drop=True)
+    pivot["_event_time"] = report_event_time(pivot)
+    return pivot.sort_values(["_event_time", "StartDateTimeGMT", "ReportId"]).drop(
+        columns="_event_time"
     ).reset_index(drop=True)
 
 def filter_reportpivots_for_voyage(
@@ -9007,7 +9041,7 @@ def cargo_report_timeline(cargo_by_report: pd.DataFrame, rp_voyage: pd.DataFrame
             pd.to_datetime(rd["StartDateTimeGMT"], errors="coerce", utc=True)
         )
         rd["Source"] = "ReportData"
-        keep = [column for column in ["DateTime", "Source", "ReportId", "ReportType", "StateName", "Cargo Weight [tons]", "TEU Loaded Units", "TEU Discharged Units", "Reefers Loaded Units", "Reefers Discharged Units"] if column in rd.columns]
+        keep = [column for column in ["DateTime", "Source", "ReportId", "ReportType", "StateName", ONBOARD_UNITS_FIELD, "Cargo Weight [tons]", "TEU Loaded Units", "TEU Discharged Units", "Reefers Loaded Units", "Reefers Discharged Units"] if column in rd.columns]
         frames.append(rd[keep])
     if not rp_voyage.empty:
         rp = rp_voyage.copy()
@@ -9024,7 +9058,8 @@ def cargo_report_timeline(cargo_by_report: pd.DataFrame, rp_voyage: pd.DataFrame
         return pd.DataFrame()
     timeline = pd.concat(frames, ignore_index=True, sort=False)
     timeline["DateTime"] = pd.to_datetime(timeline["DateTime"], errors="coerce", utc=True)
-    return timeline.sort_values(["DateTime", "Source"], na_position="last").reset_index(drop=True)
+    timeline = timeline.sort_values(["DateTime", "Source"], na_position="last", kind="stable").reset_index(drop=True)
+    return fill_onboard_units_by_report(timeline)
 
 
 def cargo_excel_bytes(
@@ -9353,7 +9388,7 @@ def render_cargo_voyages_workspace(
     voyage_end = pd.to_datetime(voyage["End"], errors="coerce", utc=True)
 
     detail_cache_signature = sha256(
-        f"{overview_cache_signature}|{vessel}|{voyage_id}|{voyage_start}|{voyage_end}".encode("utf-8")
+        f"onboard-units-v1|{overview_cache_signature}|{vessel}|{voyage_id}|{voyage_start}|{voyage_end}".encode("utf-8")
     ).hexdigest()
     cached_detail = st.session_state.get("atlas_cargo_detail_cache")
     if (
@@ -9376,8 +9411,9 @@ def render_cargo_voyages_workspace(
         ].copy().sort_values("DateTime")
         rp_voyage = filter_reportpivots_for_voyage(vessel_rp, voyage_start, voyage_end)
         cargo_long = cargo_reportdata_for_voyage(long_df, vessel, voyage_start, voyage_end)
-        cargo_by_report = pivot_cargo_reports(cargo_long)
+        cargo_by_report = pivot_cargo_reports(cargo_long, include_all_reports=True)
         timeline = cargo_report_timeline(cargo_by_report, rp_voyage)
+        cargo_by_report = fill_onboard_units_by_report(cargo_by_report)
         selected_fuel_long = fuel_reportdata_selected(long_df, [vessel])
         selected_fuel_reports = pivot_fuel_reports(selected_fuel_long)
         fuel_voyage = fuel_reports_for_voyage(selected_fuel_reports, vessel, voyage_start, voyage_end)
@@ -9422,14 +9458,19 @@ def render_cargo_voyages_workspace(
     )
 
     st.markdown('<div class="section-title">Cargo status by report</div>', unsafe_allow_html=True)
+    st.caption(
+        "Onboard units carry forward from the latest reported count within this voyage. "
+        "Rows before the first reported count stay blank."
+    )
     status_columns = [column for column in [
         "ReportId", "ReportType", "StartDateTimeGMT", "EndDateTimeGMT", "StateName",
+        ONBOARD_UNITS_FIELD, ONBOARD_UNITS_STATUS,
         "Cargo Weight [tons]", "Total Number Full Units (20 and 40ft)",
         "Total Number Empty Units (20 and 40ft)", "Total Number Reefer Units (20 and 40ft)",
         "Total Number DG Units (20 and 40ft)", "TEU Loaded Units", "TEU Discharged Units",
         "Reefers Loaded Units", "Reefers Discharged Units",
     ] if column in cargo_by_report.columns]
-    if status_columns:
+    if not cargo_by_report.empty:
         render_preview_table(cargo_by_report[status_columns])
     else:
         st.info("No cargo ReportData rows are available for this voyage in the prepared snapshot.")
@@ -9500,7 +9541,7 @@ def render_cargo_voyages_workspace(
         )
         st.session_state["atlas_cargo_detail_tab"] = detail_tab
         fields_map = {
-            "Cargo Summary": CARGO_SUMMARY_FIELDS,
+            "Cargo Summary": [*CARGO_SUMMARY_FIELDS, ONBOARD_UNITS_STATUS],
             "Containers": CARGO_CONTAINER_FIELDS,
             "Operations": CARGO_OPERATION_FIELDS,
             "Draft & Ballast": CARGO_DRAFT_FIELDS,
@@ -9527,7 +9568,7 @@ def render_cargo_voyages_workspace(
         "DraftFore": cargo_latest_value(rp_voyage, draft_f_col), "DraftAft": cargo_latest_value(rp_voyage, draft_a_col),
         "CargoReports": len(cargo_by_report),
     }])
-    export_signature = sha256(f"{vessel}|{voyage_id}|{voyage_start}|{voyage_end}|{len(cargo_by_report)}|{len(rp_voyage)}".encode("utf-8")).hexdigest()
+    export_signature = detail_cache_signature
     cargo_export_ready = st.session_state.get("atlas_cargo_export_signature") == export_signature and "atlas_cargo_export_bytes" in st.session_state
     if st.button("Prepare voyage Excel", type="primary", key="atlas_prepare_cargo_excel"):
         with st.spinner("Preparing voyage workbook..."):
