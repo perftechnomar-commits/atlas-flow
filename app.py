@@ -2915,6 +2915,9 @@ TEU_UNIT_FIELD_NAMES = {
     "teu loaded units": "TEU Loaded Units",
     "teu discharged units": "TEU Discharged Units",
     ONBOARD_UNITS_FIELD.casefold(): ONBOARD_UNITS_FIELD,
+    "voyage number": "Voyage Number",
+    "voyage no": "Voyage Number",
+    "voyage no.": "Voyage Number",
 }
 
 
@@ -2989,14 +2992,14 @@ def build_pivot_table(filtered_long_df: pd.DataFrame, selected_variables: tuple[
                 selected_long["ParsedValue"] = selected_long["ParsedValue"].astype(object)
                 selected_long.loc[voyage_fields, "ParsedValue"] = selected_long.loc[
                     voyage_fields, "ReportedValue"
-                ].astype("string")
+                ].astype("string").str.strip().replace("", pd.NA)
             selected_long["_source_order"] = range(len(selected_long))
             if selected_teu:
                 selected_long, conflicts = merge_teu_unit_rows(selected_long)
                 if not conflicts.empty:
                     details = ", ".join(f"{field}: {count}" for field, count in conflicts.items())
                     st.warning(
-                        f"Conflicting unit counts in the selected reports ({details}). "
+                        f"Conflicting values in the selected reports ({details}). "
                         "The standard field spelling takes precedence; check Source Data to review the original values."
                     )
             selected_long = selected_long.sort_values("_source_order")
