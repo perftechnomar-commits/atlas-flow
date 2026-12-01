@@ -70,7 +70,7 @@ SOURCE_CONFIGS = {
 MAX_ODATA_PAGES = 1000
 MAX_CONSECUTIVE_EMPTY_ODATA_PAGES = 2
 API_CACHE_TTL_SECONDS = 21600  # 6 hours
-API_FULL_START_DATE = date(2025, 6, 1)
+API_FULL_START_DATE = date(2025, 9, 1)
 PREVIOUS_API_FULL_START_DATE = date(2026, 1, 1)
 TABLE_PREVIEW_ROW_LIMIT = 1000
 DISPLAY_DATETIME_FORMAT = "%d/%m/%Y %H:%M"
@@ -3001,6 +3001,12 @@ def build_pivot_table(filtered_long_df: pd.DataFrame, selected_variables: tuple[
                 .reset_index()
             )
             pivot_df.columns.name = None
+            # Selected fields determine columns, never the report population.
+            # Keep reports with no observation for any selected field as blanks.
+            report_rows = filtered_long_df[PIVOT_IDENTITY_COLUMNS].drop_duplicates()
+            pivot_df = report_rows.merge(
+                pivot_df, on=PIVOT_IDENTITY_COLUMNS, how="left", validate="one_to_one"
+            )
 
         for variable in api_selected_variables:
             if variable not in pivot_df.columns:
@@ -10332,6 +10338,11 @@ def main() -> None:
             filter_specs = render_column_filters(pivot_df, columns_to_filter)
 
         filtered_pivot_df = apply_column_filters(pivot_df, filter_specs)
+        st.caption(
+            "All reports present in the selected ReportData snapshot are retained, "
+            "even when selected variables are blank. Report-type and column filters still apply. "
+            "Onboard counts in Custom Analytics are reported values, not carried-forward values."
+        )
 
         display_columns = []
         for column in [*identity_columns, *selected_variables]:
