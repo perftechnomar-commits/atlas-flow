@@ -70,7 +70,8 @@ SOURCE_CONFIGS = {
 MAX_ODATA_PAGES = 1000
 MAX_CONSECUTIVE_EMPTY_ODATA_PAGES = 2
 API_CACHE_TTL_SECONDS = 21600  # 6 hours
-API_FULL_START_DATE = date(2026, 1, 1)
+API_FULL_START_DATE = date(2025, 9, 1)
+PREVIOUS_API_FULL_START_DATE = date(2026, 1, 1)
 TABLE_PREVIEW_ROW_LIMIT = 1000
 DISPLAY_DATETIME_FORMAT = "%d/%m/%Y %H:%M"
 
@@ -6449,7 +6450,7 @@ def migrate_legacy_source_snapshot(
     # adds comparison fields (including speed), so an old compact snapshot cannot
     # be considered historically complete. Force one full ReportData bootstrap;
     # wide ReportPivots/ShipPivots snapshots can be partition-migrated safely.
-    if source_key == "reportdata":
+    if source_key == "reportdata" or API_FULL_START_DATE < PREVIOUS_API_FULL_START_DATE:
         return None
     legacy_file = _legacy_source_file(source_key)
     if legacy_file is None:
@@ -6562,7 +6563,22 @@ def refresh_source_snapshot(
 
     def execute_refresh() -> tuple[dict[str, Any], dict[str, Any]]:
         existing_manifest = read_source_manifest(source_key)
-        if not source_manifest_is_valid(
+        history_backfill = (
+            not full_refresh
+            and API_FULL_START_DATE < PREVIOUS_API_FULL_START_DATE
+            and not source_manifest_is_valid(
+                source_key, existing_manifest, requested_signature, API_FULL_START_DATE
+            )
+            and source_manifest_is_valid(
+                source_key,
+                existing_manifest,
+                atlas_source_signature(
+                    source_key, username, auth_method, PREVIOUS_API_FULL_START_DATE
+                ),
+                PREVIOUS_API_FULL_START_DATE,
+            )
+        )
+        if not history_backfill and not source_manifest_is_valid(
             source_key,
             existing_manifest,
             requested_signature,
@@ -6578,7 +6594,7 @@ def refresh_source_snapshot(
                 if migrated is not None
                 else None
             )
-        if not source_manifest_is_valid(
+        if not history_backfill and not source_manifest_is_valid(
             source_key,
             existing_manifest,
             requested_signature,
@@ -6586,9 +6602,9 @@ def refresh_source_snapshot(
         ):
             existing_manifest = None
 
-        refresh_mode = "full"
+        refresh_mode = "historical_backfill" if history_backfill else "full"
         refresh_start_date = API_FULL_START_DATE
-        if not full_refresh and existing_manifest is not None:
+        if not full_refresh and not history_backfill and existing_manifest is not None:
             latest_text = (existing_manifest.get("metadata") or {}).get(
                 "latest_source_date"
             )
@@ -6624,7 +6640,7 @@ def refresh_source_snapshot(
         )
         default_minutes = (
             DEFAULT_SOURCE_FULL_REFRESH_MAX_MINUTES[source_key]
-            if refresh_mode == "full"
+            if refresh_mode != "incremental"
             else DEFAULT_SOURCE_INCREMENTAL_REFRESH_MAX_MINUTES[source_key]
         )
         max_minutes = read_int_secret(
@@ -6632,7 +6648,7 @@ def refresh_source_snapshot(
                 source_key,
                 (
                     "FULL_REFRESH_MAX_MINUTES"
-                    if refresh_mode == "full"
+                    if refresh_mode != "incremental"
                     else "INCREMENTAL_REFRESH_MAX_MINUTES"
                 ),
             ),
@@ -6640,7 +6656,9 @@ def refresh_source_snapshot(
             minimum=5,
             maximum=720,
         )
-        end_exclusive = date.today() + timedelta(days=1)
+        end_exclusive = (
+            PREVIOUS_API_FULL_START_DATE if history_backfill else date.today() + timedelta(days=1)
+        )
         work_dir: Path | None = None
         try:
             update_source_refresh_status(
@@ -6670,7 +6688,7 @@ def refresh_source_snapshot(
                 max_minutes * 60,
                 refresh_mode,
             )
-            if int(refresh_metadata.get("scanned_rows", 0) or 0) == 0:
+            if not history_backfill and int(refresh_metadata.get("scanned_rows", 0) or 0) == 0:
                 if existing_manifest is not None:
                     metadata = dict(existing_manifest.get("metadata") or {})
                     metadata.update(
@@ -6707,7 +6725,7 @@ def refresh_source_snapshot(
                 source_key,
                 (
                     existing_manifest
-                    if refresh_mode == "incremental"
+                    if refresh_mode in {"incremental", "historical_backfill"}
                     else None
                 ),
                 refresh_start_date,
